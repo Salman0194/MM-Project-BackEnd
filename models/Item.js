@@ -17,9 +17,16 @@ const Item = sequelize.define(
       allowNull: false,
     },
 
+    // 🔹 Cloudinary Image URL
     image: {
-      type: DataTypes.STRING, // store filename
+      type: DataTypes.TEXT, // store full Cloudinary URL
       allowNull: false,
+    },
+
+    // 🔹 Cloudinary Public ID (important for delete/update)
+    imagePublicId: {
+      type: DataTypes.STRING,
+      allowNull: true,   // ✅ TEMPORARY FIX
     },
 
     price: {

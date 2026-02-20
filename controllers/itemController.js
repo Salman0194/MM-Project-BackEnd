@@ -1,31 +1,46 @@
 const Item = require("../models/Item");
 const Brand = require("../models/Brand");
 const Category = require("../models/Category");
-const fs = require("fs");
-const path = require("path");
+const cloudinary = require("../config/cloudinary");
+const streamifier = require("streamifier");
 
 /*
-  ➕ Create Item (Image Required)
-  Fixes the 500 Error by providing the 'image' value during initial creation.
+  🔹 Helper: Upload buffer to Cloudinary
+*/
+const uploadToCloudinary = (fileBuffer) => {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { folder: "items" },
+      (error, result) => {
+        if (result) resolve(result);
+        else reject(error);
+      }
+    );
+
+    streamifier.createReadStream(fileBuffer).pipe(stream);
+  });
+};
+
+/*
+  ➕ Create Item
 */
 exports.createItem = async (req, res) => {
   try {
     const { name, price, stock, sku, brandId, categoryId } = req.body;
 
-    // 1. Verify the file reached the server
     if (!req.file) {
       return res.status(400).json({ message: "Item image is required" });
     }
 
-    // 2. Validate brand and category exist
     const brand = await Brand.findByPk(brandId);
     if (!brand) return res.status(404).json({ message: "Brand not found" });
 
     const category = await Category.findByPk(categoryId);
     if (!category) return res.status(404).json({ message: "Category not found" });
 
-    // 3. FIX: Create the item using the current multer filename as a placeholder
-    // This prevents the 'notNull' violation
+    // Upload image to Cloudinary
+    const result = await uploadToCloudinary(req.file.buffer);
+
     const item = await Item.create({
       name,
       price,
@@ -33,39 +48,22 @@ exports.createItem = async (req, res) => {
       sku,
       brandId,
       categoryId,
-      image: req.file.filename, // Temporary value to satisfy the database
+      image: result.secure_url,     // Save image URL
+      imagePublicId: result.public_id, // Save public_id for delete
     });
-
-    // 4. Now rename the file to your desired format (itemId.ext)
-    const ext = path.extname(req.file.originalname);
-    const newFileName = `${item.id}${ext}`;
-    const oldPath = path.join("uploads", req.file.filename);
-    const newPath = path.join("uploads", newFileName);
-
-    if (fs.existsSync(oldPath)) {
-      fs.renameSync(oldPath, newPath);
-    }
-
-    // 5. Update the record with the final formatted name
-    item.image = newFileName;
-    await item.save();
 
     res.status(201).json({
       message: "Item created successfully",
       item,
     });
+
   } catch (error) {
-    // Cleanup: If DB fails, delete the uploaded file to prevent junk files
-    if (req.file) {
-      const filePath = path.join("uploads", req.file.filename);
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    }
     res.status(500).json({ message: error.message });
   }
 };
 
 /*
-  📥 Get All Items (Includes Brand + Category data)
+  📥 Get All Items
 */
 exports.getAllItems = async (req, res) => {
   try {
@@ -73,19 +71,14 @@ exports.getAllItems = async (req, res) => {
 
     const whereCondition = {};
 
-    if (brandId) {
-      whereCondition.brandId = brandId;
-    }
-
-    if (categoryId) {
-      whereCondition.categoryId = categoryId;
-    }
+    if (brandId) whereCondition.brandId = brandId;
+    if (categoryId) whereCondition.categoryId = categoryId;
 
     const items = await Item.findAll({
       where: whereCondition,
       include: [
         { model: Brand, attributes: ["id", "name"] },
-        { model: Category, attributes: ["id", "name"] }
+        { model: Category, attributes: ["id", "name"] },
       ],
       order: [["createdAt", "DESC"]],
     });
@@ -103,14 +96,8 @@ exports.getItemById = async (req, res) => {
   try {
     const item = await Item.findByPk(req.params.id, {
       include: [
-        {
-          model: Brand,
-          attributes: ["id", "name"],
-        },
-        {
-          model: Category,
-          attributes: ["id", "name"],
-        },
+        { model: Brand, attributes: ["id", "name"] },
+        { model: Category, attributes: ["id", "name"] },
       ],
     });
 
@@ -125,7 +112,7 @@ exports.getItemById = async (req, res) => {
 };
 
 /*
-  ✏️ Update Item (Optional Image Update)
+  ✏️ Update Item
 */
 exports.updateItem = async (req, res) => {
   try {
@@ -133,11 +120,9 @@ exports.updateItem = async (req, res) => {
 
     const item = await Item.findByPk(req.params.id);
     if (!item) {
-      if (req.file) fs.unlinkSync(req.file.path);
       return res.status(404).json({ message: "Item not found" });
     }
 
-    // Validate brand & category if provided
     if (brandId) {
       const brand = await Brand.findByPk(brandId);
       if (!brand) return res.status(404).json({ message: "Brand not found" });
@@ -148,27 +133,17 @@ exports.updateItem = async (req, res) => {
       if (!category) return res.status(404).json({ message: "Category not found" });
     }
 
-    // 🖼️ If a new image is uploaded, handle replacement
+    // If new image uploaded
     if (req.file) {
-      const ext = path.extname(req.file.originalname);
-      const newFileName = `${item.id}${ext}`;
-      const oldPath = path.join("uploads", req.file.filename);
-      const newPath = path.join("uploads", newFileName);
-
-      // Delete the existing physical file
-      if (item.image) {
-        const existingPath = path.join("uploads", item.image);
-        if (fs.existsSync(existingPath)) {
-          fs.unlinkSync(existingPath);
-        }
+      // Delete old image from Cloudinary
+      if (item.imagePublicId) {
+        await cloudinary.uploader.destroy(item.imagePublicId);
       }
 
-      // Move/Rename the new file
-      if (fs.existsSync(oldPath)) {
-        fs.renameSync(oldPath, newPath);
-      }
+      const result = await uploadToCloudinary(req.file.buffer);
 
-      item.image = newFileName;
+      item.image = result.secure_url;
+      item.imagePublicId = result.public_id;
     }
 
     await item.update({
@@ -180,19 +155,21 @@ exports.updateItem = async (req, res) => {
       categoryId: categoryId ?? item.categoryId,
       isActive: isActive ?? item.isActive,
       image: item.image,
+      imagePublicId: item.imagePublicId,
     });
 
     res.json({
       message: "Item updated successfully",
       item,
     });
+
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 };
 
 /*
-  ❌ Delete Item (Also removes physical image file)
+  ❌ Delete Item
 */
 exports.deleteItem = async (req, res) => {
   try {
@@ -202,17 +179,15 @@ exports.deleteItem = async (req, res) => {
       return res.status(404).json({ message: "Item not found" });
     }
 
-    // Safely delete the image from the server storage
-    if (item.image) {
-      const imagePath = path.join("uploads", item.image);
-      if (fs.existsSync(imagePath)) {
-        fs.unlinkSync(imagePath);
-      }
+    // Delete image from Cloudinary
+    if (item.imagePublicId) {
+      await cloudinary.uploader.destroy(item.imagePublicId);
     }
 
     await item.destroy();
 
     res.json({ message: "Item deleted successfully" });
+
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
